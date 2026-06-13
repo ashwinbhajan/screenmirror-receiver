@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<!--
+  Custom Cast Receiver for Screen Mirror.
+
+  Why this exists:
+  The Default Media Receiver (CC1AD845) repeatedly rejected our LIVE fMP4 (CMAF)
+  HLS screen-mirror stream — it would fetch master.m3u8 + video.m3u8 and then
+  refuse to load the video init segment ("could not load the live-stream
+  playlist"). The Default Receiver gives us zero control over its player config
+  or its handling of the sender's HLS format hints, and its live-fMP4 support is
+  unreliable across TV brands (Android TV / MiTV especially).
+
+  This receiver fixes that by:
+    1. Forcing the correct HLS hints ON THE RECEIVER in a LOAD interceptor
+       (fMP4 video segments + LIVE), regardless of what the sender sends.
+    2. Tuning the player for a live, low-latency, ever-growing playlist.
+    3. Surfacing the *real* player error code on screen + in the debug console,
+       so any future failure is diagnosable instead of a black box.
+
+  Deploy + register: see CastReceiver/README.md
+-->
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Screen Mirror Receiver</title>
+    <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+    <style>
+      html, body {
+        margin: 0;
+        height: 100%;
+        background: #000;
+        overflow: hidden;
+        font-family: -apple-system, Roboto, "Segoe UI", sans-serif;
+      }
+      cast-media-player {
+        --background-color: #000;
+        --splash-image: none;
+      }
+      #status {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        padding: 14px 20px;
+        color: #fff;
+        font-size: 22px;
+        background: linear-gradient(transparent, rgba(0, 0, 0, 0.85));
+        text-align: center;
+        opacity: 0;
+        transition: opacity 0.3s ease;
+        pointer-events: none;
+        z-index: 10;
+      }
+      #status.show { opacity: 1; }
+      #status.error { color: #ff7a59; }
+    </style>
+  </head>
+  <body>
+    <cast-media-player></cast-media-player>
+    <div id="status"></div>
+
+    <script>
+      const statusEl = document.getElementById("status");
+      let hideTimer = null;
+
+      function showStatus(text, isError) {
+        statusEl.textContent = text;
+        statusEl.classList.toggle("error", !!isError);
+        statusEl.classList.add("show");
+        if (hideTimer) clearTimeout(hideTimer);
+        // Keep errors on screen; auto-hide transient status.
+        if (!isError) {
+          hideTimer = setTimeout(() => statusEl.classList.remove("show"), 2500);
+        }
+      }
+
+      const context = cast.framework.CastReceiverContext.getInstance();
+      const playerManager = context.getPlayerManager();
+
+      const messages = cast.framework.messages;
+      const events = cast.framework.events;
+
+      // ---- 1. Tune the player for a live, growing fMP4 HLS playlist. ----
+      const playbackConfig = new cast.framework.PlaybackConfig();
+      // After a stall/buffer, jump back to the live edge instead of stalling.
+      playbackConfig.autoResumeDuration = 5;
+      playbackConfig.autoResumeNumberOfSegments = 1;
+      // Don't sit forever waiting for a perfect buffer on a live stream.
+      playbackConfig.initialBandwidth = 3500000;
+      playerManager.setPlaybackConfig(playbackConfig);
+
+      // ---- 2. Normalize every LOAD so the player always treats the stream
+      //         as LIVE fMP4 HLS, even if the sender's hints are missing. ----
+      playerManager.setMessageInterceptor(messages.MessageType.LOAD, (request) => {
+        try {
+          const media = request.media;
+          if (media) {
+            media.contentType = "application/vnd.apple.mpegurl";
+            media.streamType = messages.StreamType.LIVE;
+            media.hlsVideoSegmentFormat = messages.HlsVideoSegmentFormat.FMP4;
+            // Video-only stream: do NOT advertise an audio segment format,
+            // or the player waits for an audio track that does not exist.
+          }
+          showStatus("Loading screen stream…");
+        } catch (e) {
+          console.error("LOAD interceptor error", e);
+        }
+        return request;
+      });
+
+      // ---- 3. Full diagnostics: surface the real player error. ----
+      playerManager.addEventListener(events.EventType.ERROR, (event) => {
+        const detail =
+          "code=" + event.detailedErrorCode +
+          (event.error ? " | " + JSON.stringify(event.error) : "");
+        console.error("CAF PLAYER ERROR", detail, event);
+        showStatus("TV player error " + event.detailedErrorCode, true);
+      });
+
+      playerManager.addEventListener(events.EventType.MEDIA_STATUS, (event) => {
+        const state = event.mediaStatus && event.mediaStatus.playerState;
+        if (state === "PLAYING") {
+          showStatus("Mirroring live");
+        } else if (state === "BUFFERING") {
+          showStatus("Buffering…");
+        }
+      });
+
+      playerManager.addEventListener(events.EventType.PLAYING, () =>
+        showStatus("Mirroring live")
+      );
+
+      // Map low-level CAF error codes to readable hints in the console.
+      const options = new cast.framework.CastReceiverContextOptions();
+      // Keep the receiver alive while idle so quick reconnects work.
+      options.maxInactivity = 3600;
+      // Log everything to the remote debugger.
+      context.setLoggerLevel(cast.framework.LoggerLevel.DEBUG);
+
+      context.start(options);
+    </script>
+  </body>
+</html>
